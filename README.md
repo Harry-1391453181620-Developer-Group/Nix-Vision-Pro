@@ -109,7 +109,7 @@ Syncthing and locally on CPU for smoke tests.
 ### 1. Warm-up only
 
 Warm-up must be at least 5 epochs; the default is 15 because MAOL warm-up does
-**not** use a pretrained `--init-from` backbone.  It uses clean images by
+**not** start from a pretrained backbone.  It uses clean images by
 default (RandAugment is off), recomputes leaf centers at every epoch, and freezes
 them.  `tau` is fixed at `1.0` for the first 100 iterations; afterwards the
 measured `tau_warm` is used.  If `tau_warm < --maol-tau-floor` (default `1e-2`),
@@ -123,6 +123,9 @@ python train.py `
   --device cuda `
   --batch-size 128 `
   --num-workers 8 `
+  --seed 42 `
+  --dedupe `
+  --test-split 0.1 `
   --model-width-scale 1.5 `
   --maol-warmup-epochs 15 `
   --maol-warmup-only `
@@ -131,6 +134,12 @@ python train.py `
   --json-dir runs `
   --no-early-stop
 ```
+
+`--dedupe` and `--test-split` must match the probe and full-training commands
+below.  Dedupe removes byte-identical duplicate images before splitting, and the
+test split is reserved out of the training side, so warm-up never sees test
+images.  Runs that enable these flags are not numerically comparable with the
+historical 120/150/250-epoch runs.
 
 At the end, the sanity gate checks:
 
@@ -159,6 +168,9 @@ python train.py `
   --device cuda `
   --batch-size 128 `
   --num-workers 8 `
+  --seed 42 `
+  --dedupe `
+  --test-split 0.1 `
   --maol-probe-only `
   --maol-probe-steps 100 `
   --maol-probe-no-update `
@@ -188,17 +200,35 @@ Lambda guidance:
 - `L_sep` is noisy early; starting at `0.1` is reasonable.
 - `L_cov` and `L_center` are stability terms; keep them in `0.1-1.0`.
 
-### 3. Full MAOL training
+### 3. Full MAOL training (250-epoch long run)
+
+`--epochs 250` is the length of the current best-MAOL run (91.15% validation,
+2026-11-15).  Selection and early stopping still use `val_acc` on the EMA
+weights; the 2026-11-18 flags below add honest measurement rather than a new
+selection rule: `--dedupe` removes byte-identical duplicates before splitting,
+`--test-split 0.1` reserves a held-out test split (evaluated once after
+training; the test file is written only when the split is non-empty),
+`--paired-eval` evaluates the live weights on the same validation split every
+epoch and saves their best checkpoint, and `--seed-list` repeats the whole job
+once per seed (per-seed checkpoints get a `_seed<seed>` suffix).
 
 ```powershell
 python train.py `
   --data-dir Dataset `
   --device cuda `
-  --epochs 120 `
+  --epochs 250 `
   --batch-size 128 `
+  --num-workers 8 `
+  --warmup-epochs 5 `
+  --seed 42 `
+  --dedupe `
+  --test-split 0.1 `
+  --seed-list 42 43 44 `
   --model-width-scale 1.5 `
   --maol-mode full `
   --ema 0.9999 `
+  --paired-eval `
+  --live-checkpoint checkpoints/maol_live_model.pt `
   --maol-warmup-ckpt checkpoints/maol_warmup.pt `
   --maol-lambda-intra 1.0 `
   --maol-lambda-sep 2.0 `
@@ -210,6 +240,20 @@ python train.py `
   --plot-real-time
 ```
 
+A run now writes `test_metrics.json` (held-out test accuracy for the EMA and
+live checkpoints, per-class accuracy, confusion matrix), `dedupe_report.json`,
+and a `summary.json` with `best_epoch_live`, `best_val_acc_live`, `test_metrics`,
+and `seed`; epoch rows gain `val_live_acc`, `val_live_loss_total`,
+`val_live_loss_ce`, and `improved_live`.  Multi-seed runs also write
+`runs/aggregate-<timestamp>-seedlist.json` with mean/std across seeds.
+
+The historical protocol behind 91.15% (the same validation images also selected
+the best epoch; no dedupe and no held-out test) is the same command with
+`--epochs 250`, `--no-paired-eval` (paired evaluation defaults on when EMA is
+enabled), and **without** `--dedupe --test-split --live-checkpoint
+--seed-list`; see `best_train_commands.txt` step 4b.  Never compare numbers
+across the two protocols.
+
 If `--maol-warmup-ckpt` exists, full training loads it, runs the same sanity
 gate on the validation split, and skips warm-up.  A failed gate exits with code
 `2` before any training step.  Use `--maol-force-warmup` to regenerate the
@@ -219,8 +263,9 @@ automatically and must pass the same gate before training starts.
 ### 4. CE linear control (no MAOL)
 
 `--maol-mode none` is the no-MAOL control: raw `fc1+ReLU`, `Linear(256, N)`, CE
-only, no warm-up, no probe, no wells.  Use the same epochs/LR/augmentation/EMA as
-the MAOL run you are comparing against.
+only, no warm-up, no probe, no wells.  Use the same epochs/LR/augmentation/EMA
+and the same `--dedupe`/`--test-split` flags as the MAOL run you are comparing
+against.
 
 The current dataset has 18 leaf classes, so both MAOL and this control run
 18-class.  The historical 93.6% MAOIDL model used **12 classes** and a
@@ -230,10 +275,12 @@ token-transformer head; it is not a direct comparison with the current runs.
 python train.py `
   --data-dir Dataset `
   --device cuda `
-  --epochs 120 `
+  --epochs 250 `
   --batch-size 128 `
   --num-workers 8 `
   --seed 42 `
+  --dedupe `
+  --test-split 0.1 `
   --amp-mode auto `
   --optimizer adamw `
   --lr 0.0002 `
@@ -250,6 +297,8 @@ python train.py `
   --model-width-scale 1.5 `
   --maol-mode none `
   --ema 0.9999 `
+  --paired-eval `
+  --live-checkpoint checkpoints/ce_live_model.pt `
   --early-stop `
   --early-stop-metric val_acc `
   --patience 50 `
@@ -260,8 +309,10 @@ python train.py `
 ```
 
 The run directory is named `...-ce-seed_42`; checkpoints record
-`head_type=linear`, `embedding_norm=raw`, and `maol=false`.  `predict.py` accepts
-both MAOL and CE checkpoints; the GUI remains MAOL-only.
+`head_type=linear`, `embedding_norm=raw`, and `maol=false`.  Like the MAOL run,
+the CE control writes `test_metrics.json` and, with `--paired-eval`, a best-live
+checkpoint (`checkpoints/ce_live_model.pt`).  `predict.py` accepts both MAOL and
+CE checkpoints; the GUI remains MAOL-only.
 
 ## Inference
 
@@ -297,16 +348,33 @@ runs/<timestamp>-ce-seed_42/     # CE linear control
   warmup_stats.json         # MAOL only
   epoch_metrics.jsonl
   summary.json
+  test_metrics.json         # held-out test split (written only when --test-split > 0)
+  dedupe_report.json        # when --dedupe was used
+runs/aggregate-<timestamp>-seedlist.json   # when --seed-list was used
 ```
+
+With `--seed-list`, per-seed runs write `<checkpoint stem>_seed<seed><suffix>`
+(e.g. `checkpoints/maol_model_seed43.pt`); an explicit `--live-checkpoint`
+gets the same treatment (e.g. `checkpoints/maol_live_model_seed43.pt`).
+`test_metrics.json` evaluates only checkpoints written by the current run
+(stale files from an earlier run are skipped).
 
 Per epoch the trainer logs train/val total, CE, intra, sep, nest, cov, center,
 accuracy, gap, gradient norm, hidden norm, `tau`, `d_intra`, `d_inter`,
 `margin_cap`, mean leaf radius, mean leaf center norm, and the five lambdas.
+With `--paired-eval` and EMA enabled, each row also logs `val_live_acc`,
+`val_live_loss_total`, `val_live_loss_ce`, and `improved_live`.
 `mean_leaf_center_norm` is the norm of the raw `head.centers` parameter (the head
 classifies with internally normalized centers, so the reported value is slightly
 below 1); `d_intra`, `d_inter` and `margin_cap` are warm-up-derived constants and
 therefore identical in every row by design.
 The CE control logs zero for the well/geometry fields and no `warmup_*` files.
+
+`summary.json` contains `best_val_acc` / `best_epoch` (EMA selection model),
+`best_val_acc_live` / `best_epoch_live` (paired live model), `test_metrics` with
+per-checkpoint `acc`, `macro_acc`, `per_class_acc`, and `confusion_matrix`, and
+the `seed` used.  Only `test_metrics` is a held-out number; `best_val_acc`
+selected the checkpoint and is therefore optimistically biased.
 
 Plotting is owned by the trainer:
 
@@ -347,12 +415,33 @@ window opens only when the active matplotlib backend supports one:
   one-epoch statistics/weights mismatch drops validation accuracy from 73.5%
   to 63.9%, and a 112-epoch mismatch drops it to 4.2%.  Use the same EMA
   setting for MAOL and CE controls.
+- Paired evaluation (`--paired-eval`, default on when EMA is enabled) logs both
+  weight views: EMA remains the selection/early-stopping model, while the live
+  model is evaluated on the same validation split every epoch and its best
+  checkpoint is saved separately when it improves (default path
+  `checkpoints/*_live.pt`).  This makes the live-vs-EMA gap measurable instead of
+  inferred; the reported 91.15% is an EMA-number and is not directly comparable
+  to a live number.
+- `--test-split 0.1` reserves a held-out test split that is never used for
+  training, selection, or early stopping; it is evaluated once after training
+  into `test_metrics.json` (not written when the split is empty).  Tuning
+  against it would make it a validation set again, so treat it as read-once.
+- `--dedupe` hashes every image (BLAKE2b-128) and removes byte-identical copies
+  before splitting, so duplicates cannot leak across train/val/test; the report
+  lands in `dedupe_report.json`.  The historical runs predate this and contained
+  49 validation images byte-identical to training images (+0.05pp).  Hashing the
+  full 34,233-image dataset costs about 3 minutes per run and repeats for every
+  seed in a `--seed-list` run.
+- `--seed-list 42 43 44` repeats the whole job once per seed and writes
+  `runs/aggregate-<timestamp>-seedlist.json` with mean/std per metric; per-seed
+  checkpoints get a `_seed<seed>` suffix.  A single seed cannot support a
+  significance claim.
 - Class weighting is optional and **off by default** (standard CE).
 - Temporary backbone freeze is optional and **off by default**.
 - AMP is supported with `--amp-mode {auto,on,off}`.
 - Checkpoints are loaded with `weights_only=True`; load only trusted files.
-- Warm-up and probe do **not** use `--init-from`; MAOL starts from the current
-  backbone and forms the unit-sphere geometry itself.
+- Warm-up and probe do **not** start from a pretrained checkpoint; MAOL starts
+  from the current backbone and forms the unit-sphere geometry itself.
 
 ## Tests
 
@@ -360,3 +449,10 @@ window opens only when the active matplotlib backend supports one:
 $env:MPLBACKEND = "Agg"
 .\venv313\Scripts\python.exe -m pytest tests -q -p no:cacheprovider
 ```
+
+The 2026-11-18 additions are covered at unit/helper level by
+`tests/test_paired_eval_splits.py` (dedupe, three-way split, CLI validation,
+paired-eval helpers, seed aggregation).  The end-to-end wiring (dedupe before
+split, test images never touched before the final evaluation, `test_metrics.json`
+contents) is exercised by the synthetic smoke script rather than by pytest; a
+full-Dataset long run is still the remaining validation step.

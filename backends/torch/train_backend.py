@@ -31,7 +31,14 @@ from torch.utils.data import DataLoader, Dataset
 import config
 from backends.torch.model import TorchCNN, load_checkpoint_state, resolve_checkpoint_runtime_config
 from data.loaders import load_image
-from data.nested import DatasetIndex, discover_nested_dataset, split_dataset, stratified_split
+from data.nested import (
+    DatasetIndex,
+    deduplicate_dataset,
+    discover_nested_dataset,
+    split_dataset,
+    stratified_three_way_split,
+    stratified_split,
+)
 from data.preprocessing import preprocess_image
 from maol.losses import compute_maol_losses
 from maol.stats import (
@@ -851,6 +858,321 @@ def _lambdas(args: argparse.Namespace) -> dict[str, float]:
     }
 
 
+def _resolve_live_checkpoint(args: argparse.Namespace) -> Path | None:
+    """Best-live-model checkpoint path when paired evaluation is enabled."""
+    if not bool(getattr(args, "ema", False)) or not bool(getattr(args, "paired_eval", True)):
+        return None
+    live_path = getattr(args, "live_checkpoint", None)
+    if live_path:
+        return Path(str(live_path))
+    checkpoint = Path(str(args.checkpoint))
+    return checkpoint.with_name(f"{checkpoint.stem}_live{checkpoint.suffix}")
+
+
+def _seed_checkpoint_path(path: str, seed: int) -> str:
+    """Return the per-seed sibling of a checkpoint path for multi-seed runs."""
+    target = Path(str(path))
+    return str(target.with_name(f"{target.stem}_seed{int(seed)}{target.suffix}"))
+
+
+def _dedupe_erased_classes(original_counts: Any, deduped_counts: Any, class_names: Any) -> list[str]:
+    """Class names that lost every image to dedupe (training would have no samples)."""
+    return [
+        str(name)
+        for name, before, after in zip(class_names, original_counts, deduped_counts, strict=False)
+        if int(before) > 0 and int(after) == 0
+    ]
+
+
+def _checkpoint_is_fresh(path: Path, started_at: float | None) -> bool:
+    """True when a checkpoint was (re)written during the current run."""
+    if started_at is None:
+        return True
+    try:
+        modified = Path(path).stat().st_mtime
+    except OSError:
+        return False
+    return modified >= float(started_at) - 1.0
+
+
+def _is_improved(
+    *,
+    metric: str,
+    val_acc: float,
+    val_loss: float,
+    best_acc: float,
+    best_loss: float,
+    min_delta: float,
+) -> bool:
+    """Return True when the current epoch improves the tracked selection metric."""
+    if metric == "val_loss":
+        return bool(val_loss < (best_loss - min_delta))
+    return bool(val_acc > (best_acc + min_delta))
+
+
+def _evaluate_models(
+    primary_model: torch.nn.Module,
+    secondary_model: torch.nn.Module | None,
+    loader: "DataLoader[tuple[torch.Tensor, torch.Tensor]]" | None,
+    device: torch.device,
+    *,
+    args: argparse.Namespace,
+    lambdas: Mapping[str, float],
+    class_weights: torch.Tensor | None,
+    amp_dtype: torch.dtype | None,
+) -> tuple[dict[str, float], dict[str, float] | None]:
+    """Evaluate the primary model and, when present, the secondary (live) model."""
+    if loader is None:
+        return _empty_metrics(), None
+    if args.maol_mode == "none":
+        primary = evaluate_linear_loader(primary_model, loader, device, class_weights=class_weights, amp_dtype=amp_dtype)
+        secondary = (
+            evaluate_linear_loader(secondary_model, loader, device, class_weights=class_weights, amp_dtype=amp_dtype)
+            if secondary_model is not None
+            else None
+        )
+        return primary, secondary
+    primary = evaluate_loader(
+        primary_model,
+        loader,
+        device,
+        lambdas=lambdas,
+        gamma=float(args.maol_gamma),
+        eta=float(args.maol_eta),
+        class_weights=class_weights,
+        amp_dtype=amp_dtype,
+    )
+    secondary = (
+        evaluate_loader(
+            secondary_model,
+            loader,
+            device,
+            lambdas=lambdas,
+            gamma=float(args.maol_gamma),
+            eta=float(args.maol_eta),
+            class_weights=class_weights,
+            amp_dtype=amp_dtype,
+        )
+        if secondary_model is not None
+        else None
+    )
+    return primary, secondary
+
+
+def _build_evaluation_model(model: TorchCNN, args: argparse.Namespace) -> TorchCNN:
+    """Build an identically shaped model used to load one saved checkpoint."""
+    maol = bool(args.maol_mode != "none")
+    node_weights = None
+    if maol and model.head is not None:
+        node_weights = torch.as_tensor(model.head.node_weights, dtype=torch.float64).detach().cpu().tolist()
+    return TorchCNN(
+        input_size=model.input_size,
+        num_classes=model.num_classes,
+        tree=model.tree,
+        maol=maol,
+        class_names=model.class_names,
+        seed=int(args.seed),
+        width_scale=model.width_scale,
+        embedding_dim=model.embedding_dim,
+        node_weights=node_weights,
+    )
+
+
+@torch.no_grad()
+def _predict_labels(
+    model: torch.nn.Module,
+    loader: "DataLoader[tuple[torch.Tensor, torch.Tensor]]",
+    device: torch.device,
+    *,
+    amp_dtype: torch.dtype | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (true labels, predicted labels) for one loader pass."""
+    model.eval()
+    true_parts: list[torch.Tensor] = []
+    pred_parts: list[torch.Tensor] = []
+    for x_cpu, y_cpu in loader:
+        x, y = _move_batch(x_cpu, y_cpu, device)
+        with _autocast(device, amp_dtype):
+            logits = model(x)
+        pred_parts.append(logits.argmax(dim=1).detach().cpu())
+        true_parts.append(y.detach().cpu())
+    if not true_parts:
+        return np.empty((0,), dtype=np.int64), np.empty((0,), dtype=np.int64)
+    return (
+        np.concatenate([part.numpy() for part in true_parts]).astype(np.int64),
+        np.concatenate([part.numpy() for part in pred_parts]).astype(np.int64),
+    )
+
+
+def _evaluate_checkpoint_artifact(
+    checkpoint_path: Path,
+    model_proto: TorchCNN,
+    loader: "DataLoader[tuple[torch.Tensor, torch.Tensor]]",
+    device: torch.device,
+    *,
+    args: argparse.Namespace,
+    lambdas: Mapping[str, float],
+    class_weights: torch.Tensor | None,
+    amp_dtype: torch.dtype | None,
+) -> dict[str, Any]:
+    """Evaluate one saved checkpoint (EMA or live) on the held-out test loader."""
+    evaluation_model = _build_evaluation_model(model_proto, args)
+    metadata = evaluation_model.load_weights(checkpoint_path, map_location=device, strict=True)
+    _move_module_to_device(evaluation_model, device)
+    evaluation_model.eval()
+    if args.maol_mode == "none":
+        metrics = evaluate_linear_loader(
+            evaluation_model,
+            loader,
+            device,
+            class_weights=class_weights,
+            amp_dtype=amp_dtype,
+        )
+    else:
+        metrics = evaluate_loader(
+            evaluation_model,
+            loader,
+            device,
+            lambdas=lambdas,
+            gamma=float(args.maol_gamma),
+            eta=float(args.maol_eta),
+            class_weights=class_weights,
+            amp_dtype=amp_dtype,
+        )
+    true_labels, predictions = _predict_labels(evaluation_model, loader, device, amp_dtype=amp_dtype)
+    num_classes = int(evaluation_model.num_classes)
+    confusion = np.zeros((num_classes, num_classes), dtype=np.int64)
+    for truth, prediction in zip(true_labels.tolist(), predictions.tolist(), strict=True):
+        confusion[int(truth), int(prediction)] += 1
+    totals = confusion.sum(axis=1)
+    correct = confusion.diagonal()
+    per_class_acc = [
+        float(correct[index] / totals[index]) if totals[index] > 0 else float("nan") for index in range(num_classes)
+    ]
+    present = totals > 0
+    macro_acc = float(np.mean(correct[present] / totals[present])) if bool(np.any(present)) else float("nan")
+    return {
+        "checkpoint": str(Path(checkpoint_path).resolve()),
+        "n": int(true_labels.size),
+        "acc": float(metrics["acc"]),
+        "loss_total": float(metrics["loss_total"]),
+        "loss_ce": float(metrics["loss_ce"]),
+        "macro_acc": macro_acc,
+        "per_class_acc": per_class_acc,
+        "confusion_matrix": confusion.tolist(),
+        "class_names": list(evaluation_model.class_names),
+        "metadata": {
+            "is_ema": bool(metadata.get("is_ema", False)),
+            "best_epoch": metadata.get("best_epoch"),
+            "checkpoint_version": metadata.get("checkpoint_version"),
+        },
+    }
+
+
+def _run_test_evaluation(
+    checkpoint_paths: Mapping[str, Path],
+    model_proto: TorchCNN,
+    loader: "DataLoader[tuple[torch.Tensor, torch.Tensor]]" | None,
+    device: torch.device,
+    *,
+    args: argparse.Namespace,
+    lambdas: Mapping[str, float],
+    class_weights: torch.Tensor | None,
+    amp_dtype: torch.dtype | None,
+    started_at: float | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate the requested checkpoints once on the held-out test split."""
+    if loader is None:
+        return None
+    artifacts: dict[str, Any] = {}
+    for name, path in checkpoint_paths.items():
+        if not Path(path).is_file():
+            continue
+        if not _checkpoint_is_fresh(Path(path), started_at):
+            print(f"Skipping stale {name} checkpoint from a previous run: {path}")
+            continue
+        artifacts[str(name)] = _evaluate_checkpoint_artifact(
+            Path(path),
+            model_proto,
+            loader,
+            device,
+            args=args,
+            lambdas=lambdas,
+            class_weights=class_weights,
+            amp_dtype=amp_dtype,
+        )
+    if not artifacts:
+        return None
+    return {
+        "n": max(int(artifact["n"]) for artifact in artifacts.values()),
+        "artifacts": artifacts,
+    }
+
+
+def _nested_get(payload: Any, keys: tuple[str, ...]) -> Any:
+    current = payload
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _metric_stats(summaries: list[dict[str, Any]], keys: tuple[str, ...]) -> dict[str, Any]:
+    """Return count/mean/std/min/max for one numeric summary field."""
+    values: list[float] = []
+    for summary in summaries:
+        value = _nested_get(summary, keys)
+        if isinstance(value, (int, float)) and not bool(np.isnan(float(value))):
+            values.append(float(value))
+    if not values:
+        return {"count": 0}
+    return {
+        "count": len(values),
+        "mean": float(np.mean(values)),
+        "std": float(np.std(values)),
+        "min": float(min(values)),
+        "max": float(max(values)),
+    }
+
+
+def _summarize_seed_results(summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-seed summaries into a JSON-serializable report."""
+    records = [
+        {
+            "seed": summary.get("seed"),
+            "run_dir": summary.get("run_dir"),
+            "best_epoch": summary.get("best_epoch"),
+            "best_val_acc": summary.get("best_val_acc"),
+            "best_val_acc_live": summary.get("best_val_acc_live"),
+            "test_acc_ema": _nested_get(summary, ("test_metrics", "artifacts", "ema", "acc")),
+            "test_acc_live": _nested_get(summary, ("test_metrics", "artifacts", "live", "acc")),
+        }
+        for summary in summaries
+    ]
+    return {
+        "seeds": records,
+        "metrics": {
+            "best_val_acc": _metric_stats(summaries, ("best_val_acc",)),
+            "best_val_acc_live": _metric_stats(summaries, ("best_val_acc_live",)),
+            "test_acc_ema": _metric_stats(summaries, ("test_metrics", "artifacts", "ema", "acc")),
+            "test_acc_live": _metric_stats(summaries, ("test_metrics", "artifacts", "live", "acc")),
+        },
+    }
+
+
+def _write_seed_aggregate(args: argparse.Namespace, summaries: list[dict[str, Any]]) -> None:
+    """Write a multi-seed aggregate next to the run directories."""
+    aggregate = _summarize_seed_results(summaries)
+    json_dir = Path(str(args.json_dir))
+    json_dir.mkdir(parents=True, exist_ok=True)
+    output_path = json_dir / f"aggregate-{time.strftime('%Y%m%d-%H%M%S')}-seedlist.json"
+    _write_json(output_path, aggregate)
+    print(f"Seed aggregate: {output_path}")
+    for name, stats in aggregate["metrics"].items():
+        if int(stats.get("count", 0)) > 0:
+            print(f"  {name}: mean={stats['mean']:.4f} std={stats['std']:.4f} n={stats['count']}")
+
 def _save_warmup(
     model: TorchCNN,
     stats: WarmupStats,
@@ -1135,8 +1457,10 @@ def _run_training(
     run_dir: Path,
     *,
     class_weights: torch.Tensor | None,
+    test_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> dict[str, Any]:
     lambdas = _lambdas(args)
+    run_started_at = time.time()
     metrics_path = run_dir / "epoch_metrics.jsonl"
     summary_path = run_dir / "summary.json"
     if metrics_path.exists():
@@ -1174,6 +1498,8 @@ def _run_training(
         )
         ema.sync_from(model)
 
+    live_checkpoint = _resolve_live_checkpoint(args)
+
     optimizer = _build_optimizer(args, model, lr_value=float(args.lr[0]))
     amp_dtype = _resolve_amp_dtype(device, args.amp_mode)
     scaler = _make_grad_scaler(device, amp_dtype)
@@ -1189,6 +1515,9 @@ def _run_training(
     best_val_acc = 0.0
     best_val_loss = float("inf")
     best_epoch = 0
+    best_val_acc_live = 0.0
+    best_val_loss_live = float("inf")
+    best_epoch_live = 0
     bad_epochs = 0
     final_metrics: dict[str, Any] = {}
     num_batches = max(1, len(train_loader))
@@ -1290,25 +1619,30 @@ def _run_training(
         train_acc = epoch_correct / max(1, epoch_count)
         avg = {key: value / num_batches for key, value in epoch_totals.items()}
         eval_model = ema.ema_model if ema is not None else model
-        val = evaluate_loader(
+        secondary_model = model if (live_checkpoint is not None and ema is not None) else None
+        val, live_val = _evaluate_models(
             eval_model,
+            secondary_model,
             val_loader,
             device,
+            args=args,
             lambdas=lambdas,
-            gamma=float(args.maol_gamma),
-            eta=float(args.maol_eta),
             class_weights=class_weights,
             amp_dtype=amp_dtype,
         )
         val_acc = val["acc"]
         val_loss = val["loss_total"]
+        live_val_acc = float(live_val["acc"]) if live_val is not None else float("nan")
+        live_val_loss = float(live_val["loss_total"]) if live_val is not None else float("inf")
+        live_improved = False
         previous_best_acc = best_val_acc
-        if not np.isnan(val_acc):
-            best_val_acc = max(best_val_acc, val_acc)
-        improved = (
-            val_loss < (best_val_loss - float(args.min_delta))
-            if args.early_stop_metric == "val_loss"
-            else val_acc > (previous_best_acc + float(args.min_delta))
+        improved = _is_improved(
+            metric=str(args.early_stop_metric),
+            val_acc=float(val_acc),
+            val_loss=float(val_loss),
+            best_acc=float(previous_best_acc),
+            best_loss=float(best_val_loss),
+            min_delta=float(args.min_delta),
         )
         if improved:
             best_epoch = epoch + 1
@@ -1320,6 +1654,25 @@ def _run_training(
             )
         else:
             bad_epochs += 1
+        if live_val is not None and live_checkpoint is not None:
+            live_improved = _is_improved(
+                metric=str(args.early_stop_metric),
+                val_acc=float(live_val_acc),
+                val_loss=float(live_val_loss),
+                best_acc=float(best_val_acc_live),
+                best_loss=float(best_val_loss_live),
+                min_delta=float(args.min_delta),
+            )
+            best_val_loss_live = min(best_val_loss_live, float(live_val_loss))
+            if not np.isnan(live_val_acc):
+                best_val_acc_live = max(best_val_acc_live, float(live_val_acc))
+            if live_improved:
+                best_epoch_live = epoch + 1
+                model.save_weights(
+                    Path(live_checkpoint),
+                    metadata=_checkpoint_metadata(model, stats, args, is_ema=False, best_epoch=best_epoch_live),
+                )
+                print(f"  saved best live checkpoint at epoch {best_epoch_live} (val_acc={live_val_acc:.4f})")
         best_val_loss = min(best_val_loss, val_loss)
         best_val_acc = max(best_val_acc, val_acc)
 
@@ -1368,6 +1721,10 @@ def _run_training(
             "val_loss_cov": float(val["loss_cov"]),
             "val_loss_center": float(val["loss_center"]),
             "val_acc": float(val_acc),
+            "val_live_acc": float(live_val_acc),
+            "val_live_loss_total": float(live_val_loss),
+            "val_live_loss_ce": float(live_val["loss_ce"]) if live_val is not None else float("nan"),
+            "improved_live": bool(live_improved),
             "generalization_gap": float(gap),
             "gradient_norm": float(grad_norm_total / max(1, grad_norm_count)),
             "hidden_norm": float(hidden_norm_total / max(1, hidden_norm_count)),
@@ -1389,10 +1746,12 @@ def _run_training(
         _append_jsonl(metrics_path, final_metrics)
         if plotter is not None:
             plotter.update(metric_rows)
+        live_suffix = f" live_val_acc={live_val_acc:.3f}" if live_val is not None else ""
         print(
             f"[epoch {epoch + 1}/{args.epochs}] lr={current_lr:.6f} "
             f"train_loss={avg['total']:.4f} train_acc={train_acc:.3f} "
             f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} gap={gap:.3f}"
+            + live_suffix
             + (" *" if improved else "")
         )
         if args.early_stop and bad_epochs >= int(args.patience):
@@ -1405,6 +1764,28 @@ def _run_training(
             metadata=_checkpoint_metadata(model, stats, args, is_ema=False, best_epoch=best_epoch),
         )
 
+    test_metrics: dict[str, Any] | None = None
+    if test_loader is not None:
+        checkpoint_paths: dict[str, Path] = (
+            {"ema": Path(args.checkpoint)} if args.ema else {"live": Path(args.checkpoint)}
+        )
+        if live_checkpoint is not None:
+            checkpoint_paths["live"] = Path(live_checkpoint)
+        test_metrics = _run_test_evaluation(
+            checkpoint_paths,
+            model,
+            test_loader,
+            device,
+            args=args,
+            lambdas=lambdas,
+            class_weights=class_weights,
+            amp_dtype=amp_dtype,
+            started_at=run_started_at,
+        )
+        if test_metrics is not None:
+            _write_json(run_dir / "test_metrics.json", test_metrics)
+            print(f"Test metrics: {run_dir / 'test_metrics.json'}")
+
     summary = {
         "run_dir": str(run_dir),
         "checkpoint": str(Path(args.checkpoint).resolve()),
@@ -1412,6 +1793,13 @@ def _run_training(
         "best_epoch": int(best_epoch),
         "best_val_acc": float(best_val_acc),
         "best_val_loss": float(best_val_loss),
+        "best_epoch_live": int(best_epoch_live),
+        "best_val_acc_live": float(best_val_acc_live) if live_checkpoint is not None else None,
+        "best_val_loss_live": float(best_val_loss_live) if live_checkpoint is not None else None,
+        "live_checkpoint": str(Path(live_checkpoint).resolve()) if live_checkpoint is not None else None,
+        "paired_eval": bool(getattr(args, "paired_eval", False)),
+        "seed": int(args.seed),
+        "test_metrics": test_metrics,
         "final_metrics": final_metrics,
         "warmup_stats": stats.to_metadata(),
         "lambdas": lambdas,
@@ -1433,8 +1821,10 @@ def _run_linear_training(
     run_dir: Path,
     *,
     class_weights: torch.Tensor | None,
+    test_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> dict[str, Any]:
     """CE-only linear-head control (no wells, no geometry losses, no L2)."""
+    run_started_at = time.time()
     metrics_path = run_dir / "epoch_metrics.jsonl"
     summary_path = run_dir / "summary.json"
     if metrics_path.exists():
@@ -1466,6 +1856,8 @@ def _run_linear_training(
         )
         ema.sync_from(model)
 
+    live_checkpoint = _resolve_live_checkpoint(args)
+
     optimizer = _build_optimizer(args, model, lr_value=float(args.lr[0]))
     amp_dtype = _resolve_amp_dtype(device, args.amp_mode)
     scaler = _make_grad_scaler(device, amp_dtype)
@@ -1478,6 +1870,9 @@ def _run_linear_training(
     best_val_acc = 0.0
     best_val_loss = float("inf")
     best_epoch = 0
+    best_val_acc_live = 0.0
+    best_val_loss_live = float("inf")
+    best_epoch_live = 0
     bad_epochs = 0
     final_metrics: dict[str, Any] = {}
     num_batches = max(1, len(train_loader))
@@ -1551,22 +1946,30 @@ def _run_linear_training(
         train_acc = epoch_correct / max(1, epoch_count)
         train_loss = epoch_loss / num_batches
         eval_model = ema.ema_model if ema is not None else model
-        val = evaluate_linear_loader(
+        secondary_model = model if (live_checkpoint is not None and ema is not None) else None
+        val, live_val = _evaluate_models(
             eval_model,
+            secondary_model,
             val_loader,
             device,
+            args=args,
+            lambdas={},
             class_weights=class_weights,
             amp_dtype=amp_dtype,
         )
         val_acc = val["acc"]
         val_loss = val["loss_total"]
+        live_val_acc = float(live_val["acc"]) if live_val is not None else float("nan")
+        live_val_loss = float(live_val["loss_total"]) if live_val is not None else float("inf")
+        live_improved = False
         previous_best_acc = best_val_acc
-        if not np.isnan(val_acc):
-            best_val_acc = max(best_val_acc, val_acc)
-        improved = (
-            val_loss < (best_val_loss - float(args.min_delta))
-            if args.early_stop_metric == "val_loss"
-            else val_acc > (previous_best_acc + float(args.min_delta))
+        improved = _is_improved(
+            metric=str(args.early_stop_metric),
+            val_acc=float(val_acc),
+            val_loss=float(val_loss),
+            best_acc=float(previous_best_acc),
+            best_loss=float(best_val_loss),
+            min_delta=float(args.min_delta),
         )
         if improved:
             best_epoch = epoch + 1
@@ -1581,6 +1984,25 @@ def _run_linear_training(
             )
         else:
             bad_epochs += 1
+        if live_val is not None and live_checkpoint is not None:
+            live_improved = _is_improved(
+                metric=str(args.early_stop_metric),
+                val_acc=float(live_val_acc),
+                val_loss=float(live_val_loss),
+                best_acc=float(best_val_acc_live),
+                best_loss=float(best_val_loss_live),
+                min_delta=float(args.min_delta),
+            )
+            best_val_loss_live = min(best_val_loss_live, float(live_val_loss))
+            if not np.isnan(live_val_acc):
+                best_val_acc_live = max(best_val_acc_live, float(live_val_acc))
+            if live_improved:
+                best_epoch_live = epoch + 1
+                model.save_weights(
+                    Path(live_checkpoint),
+                    metadata=_linear_checkpoint_metadata(args, is_ema=False, best_epoch=best_epoch_live),
+                )
+                print(f"  saved best live checkpoint at epoch {best_epoch_live} (val_acc={live_val_acc:.4f})")
         best_val_loss = min(best_val_loss, val_loss)
         best_val_acc = max(best_val_acc, val_acc)
 
@@ -1606,6 +2028,10 @@ def _run_linear_training(
             "val_loss_cov": 0.0,
             "val_loss_center": 0.0,
             "val_acc": float(val_acc),
+            "val_live_acc": float(live_val_acc),
+            "val_live_loss_total": float(live_val_loss),
+            "val_live_loss_ce": float(live_val_loss) if live_val is not None else float("nan"),
+            "improved_live": bool(live_improved),
             "generalization_gap": float(gap),
             "gradient_norm": float(grad_norm_total / max(1, grad_norm_count)),
             "hidden_norm": float(hidden_norm_total / max(1, hidden_norm_count)),
@@ -1627,10 +2053,12 @@ def _run_linear_training(
         _append_jsonl(metrics_path, final_metrics)
         if plotter is not None:
             plotter.update(metric_rows)
+        live_suffix = f" live_val_acc={live_val_acc:.3f}" if live_val is not None else ""
         print(
             f"[epoch {epoch + 1}/{args.epochs}] lr={current_lr:.6f} "
             f"train_loss={train_loss:.4f} train_acc={train_acc:.3f} "
             f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} gap={gap:.3f}"
+            + live_suffix
             + (" *" if improved else "")
         )
         if args.early_stop and bad_epochs >= int(args.patience):
@@ -1643,6 +2071,28 @@ def _run_linear_training(
             metadata=_linear_checkpoint_metadata(args, is_ema=False, best_epoch=best_epoch),
         )
 
+    test_metrics: dict[str, Any] | None = None
+    if test_loader is not None:
+        checkpoint_paths: dict[str, Path] = (
+            {"ema": Path(args.checkpoint)} if args.ema else {"live": Path(args.checkpoint)}
+        )
+        if live_checkpoint is not None:
+            checkpoint_paths["live"] = Path(live_checkpoint)
+        test_metrics = _run_test_evaluation(
+            checkpoint_paths,
+            model,
+            test_loader,
+            device,
+            args=args,
+            lambdas={},
+            class_weights=class_weights,
+            amp_dtype=amp_dtype,
+            started_at=run_started_at,
+        )
+        if test_metrics is not None:
+            _write_json(run_dir / "test_metrics.json", test_metrics)
+            print(f"Test metrics: {run_dir / 'test_metrics.json'}")
+
     summary = {
         "run_dir": str(run_dir),
         "checkpoint": str(Path(args.checkpoint).resolve()),
@@ -1652,6 +2102,13 @@ def _run_linear_training(
         "best_epoch": int(best_epoch),
         "best_val_acc": float(best_val_acc),
         "best_val_loss": float(best_val_loss),
+        "best_epoch_live": int(best_epoch_live),
+        "best_val_acc_live": float(best_val_acc_live) if live_checkpoint is not None else None,
+        "best_val_loss_live": float(best_val_loss_live) if live_checkpoint is not None else None,
+        "live_checkpoint": str(Path(live_checkpoint).resolve()) if live_checkpoint is not None else None,
+        "paired_eval": bool(getattr(args, "paired_eval", False)),
+        "seed": int(args.seed),
+        "test_metrics": test_metrics,
         "final_metrics": final_metrics,
         "warmup_stats": None,
         "lambdas": {key: 0.0 for key in DEFAULT_LAMBDAS},
@@ -1663,6 +2120,28 @@ def _run_linear_training(
     _finalize_plotting(plotter, metric_rows, metrics_path, args)
     return summary
 
+
+def _validate_extended_args(args: argparse.Namespace) -> None:
+    """Validate the test-split / dedupe / paired-eval / seed-list flags."""
+    test_split = float(getattr(args, "test_split", 0.0))
+    if not (0.0 <= test_split < 1.0):
+        raise SystemExit("--test-split must satisfy 0 <= value < 1")
+    if float(args.val_split) + test_split >= 1.0:
+        raise SystemExit("--val-split + --test-split must be < 1")
+    live_checkpoint = getattr(args, "live_checkpoint", None)
+    if live_checkpoint:
+        live_path = Path(str(live_checkpoint))
+        if live_path.suffix.lower() not in {".pt", ".pth"}:
+            raise SystemExit("--live-checkpoint must end in .pt or .pth")
+        if live_path.resolve() == Path(str(args.checkpoint)).resolve():
+            raise SystemExit("--live-checkpoint must differ from --checkpoint")
+    seed_list = getattr(args, "seed_list", None)
+    if seed_list:
+        normalized_seeds = [int(seed) for seed in seed_list]
+        if any(seed < 0 for seed in normalized_seeds):
+            raise SystemExit("--seed-list entries must be non-negative")
+        if len(set(normalized_seeds)) != len(normalized_seeds):
+            raise SystemExit("--seed-list entries must be unique")
 
 def _resolve_ema_args(args: argparse.Namespace) -> None:
     """Normalize ``--ema``/``--no-ema``/``--ema-decay`` into a bool + decay.
@@ -1784,7 +2263,7 @@ def _partition_index(path: Path, parts: int) -> int:
     return int(digest[:8], 16) % parts
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train a MAOL CNN classifier")
     parser.add_argument("--data-dir", type=str, default=str(config.DATA_DIR))
     parser.add_argument("--epochs", type=int, default=config.NUM_EPOCHS)
@@ -1903,10 +2382,43 @@ def main() -> None:
         const=True,
         default=True,
     )
-    args = parser.parse_args()
-    _resolve_ema_args(args)
-    _validate_args(args)
+    parser.add_argument(
+        "--test-split",
+        type=float,
+        default=0.0,
+        help="Fraction of the dataset carved into a held-out test split (stratified per class); 0 disables",
+    )
+    parser.add_argument(
+        "--dedupe",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Drop byte-identical duplicate images before splitting",
+    )
+    parser.add_argument(
+        "--paired-eval",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="With --ema, also evaluate the live model each epoch and save its best checkpoint",
+    )
+    parser.add_argument(
+        "--live-checkpoint",
+        type=str,
+        default=None,
+        help="Best live-model checkpoint path (default: <checkpoint>_live.pt)",
+    )
+    parser.add_argument(
+        "--seed-list",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Run the same configuration once per seed and aggregate the results",
+    )
 
+    return parser
+
+
+def _execute(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Run one training job with already-parsed arguments."""
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
@@ -1915,8 +2427,35 @@ def main() -> None:
     pre_signature = tree_signature(data_dir) if args.enforce_readonly_dataset else None
 
     index = discover_nested_dataset(data_dir)
-    train_indices, val_indices = stratified_split(index.labels, float(args.val_split), seed=int(args.seed))
+
+    dedupe_report: dict[str, Any] | None = None
+    if args.dedupe:
+        print("Deduplicating dataset by full-file BLAKE2b digest ...")
+        original_counts = np.asarray(index.class_counts, dtype=np.int64)
+        index, dedupe_report = deduplicate_dataset(index)
+        erased_classes = _dedupe_erased_classes(original_counts, index.class_counts, index.class_names)
+        if erased_classes:
+            raise SystemExit("--dedupe removed every image of class(es): " + ", ".join(erased_classes))
+        print(
+            f"Dedupe: scanned={dedupe_report['scanned']} kept={dedupe_report['kept']} "
+            f"removed={dedupe_report['duplicates_removed']} "
+            f"conflicting_label_groups={len(dedupe_report['conflicting_label_groups'])}"
+        )
+
+    test_split = float(args.test_split)
+    if test_split > 0.0:
+        train_indices, val_indices, test_indices = stratified_three_way_split(
+            index.labels,
+            float(args.val_split),
+            test_split,
+            seed=int(args.seed),
+        )
+    else:
+        train_indices, val_indices = stratified_split(index.labels, float(args.val_split), seed=int(args.seed))
+        test_indices = np.empty((0,), dtype=np.int64)
     train_paths, y_train, val_paths, y_val = split_dataset(index, train_indices, val_indices)
+    test_paths = [index.paths[int(i)] for i in test_indices]
+    y_test = index.labels[test_indices]
 
     num_partitions = max(1, int(args.num_partitions))
     if num_partitions > 1:
@@ -1930,7 +2469,10 @@ def main() -> None:
     if len(train_paths) == 0:
         raise SystemExit("No training images found")
     class_counts = np.bincount(y_train, minlength=index.tree.num_leaves)
-    print(f"Using {len(index.class_names)} classes, {len(train_paths)} train / {len(val_paths)} val")
+    print(
+        f"Using {len(index.class_names)} classes, {len(train_paths)} train / "
+        f"{len(val_paths)} val / {len(test_paths)} test"
+    )
     print(f"Class counts: {class_counts.tolist()}")
     print(index.tree.describe())
 
@@ -1982,6 +2524,23 @@ def main() -> None:
         if val_dataset is not None
         else None
     )
+    test_dataset = (
+        TorchImageDataset(test_paths, y_test, config.INPUT_SIZE, augment_config=None)
+        if len(test_paths) > 0
+        else None
+    )
+    test_loader = (
+        _build_loader(
+            test_dataset,
+            batch_size=int(args.batch_size),
+            shuffle=False,
+            num_workers=int(args.num_workers),
+            pin_memory=pin_memory,
+            seed=int(args.seed) + 4,
+        )
+        if test_dataset is not None
+        else None
+    )
     warmup_train_loader = _build_loader(
         train_dataset if args.maol_warmup_augment else clean_train_dataset,
         batch_size=int(args.batch_size),
@@ -2020,6 +2579,9 @@ def main() -> None:
     run_dir = Path(args.maol_probe_output) if args.maol_probe_output else _prepare_run_dir(args, run_tag, index)
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    if dedupe_report is not None:
+        _write_json(run_dir / "dedupe_report.json", dedupe_report)
+
     if args.maol_mode == "none":
         summary = _run_linear_training(
             model,
@@ -2029,12 +2591,13 @@ def main() -> None:
             device,
             run_dir,
             class_weights=class_weights_tensor,
+            test_loader=test_loader,
         )
         print(f"Run summary: {run_dir / 'summary.json'}")
         print(f"Best epoch: {summary['best_epoch']}  best_val_acc={summary['best_val_acc']:.4f}")
         if args.enforce_readonly_dataset and pre_signature is not None:
             _verify_dataset_unchanged(data_dir, pre_signature, True)
-        return
+        return summary
 
     if args.maol_probe_only:
         if not warmup_ckpt.is_file():
@@ -2113,12 +2676,41 @@ def main() -> None:
         device,
         run_dir,
         class_weights=class_weights_tensor,
+        test_loader=test_loader,
     )
     print(f"Run summary: {run_dir / 'summary.json'}")
     print(f"Best epoch: {summary['best_epoch']}  best_val_acc={summary['best_val_acc']:.4f}")
 
     if args.enforce_readonly_dataset and pre_signature is not None:
         _verify_dataset_unchanged(data_dir, pre_signature, True)
+
+    return summary
+
+
+def main() -> None:
+    parser = _build_parser()
+    args = parser.parse_args()
+    _resolve_ema_args(args)
+    _validate_args(args)
+    _validate_extended_args(args)
+    seeds = [int(seed) for seed in args.seed_list] if args.seed_list else [int(args.seed)]
+    base_checkpoint = str(args.checkpoint)
+    base_live_checkpoint = str(args.live_checkpoint) if args.live_checkpoint else None
+    multi_seed = len(seeds) > 1
+    summaries: list[dict[str, Any]] = []
+    for run_number, seed in enumerate(seeds, start=1):
+        args.seed = int(seed)
+        if multi_seed:
+            args.checkpoint = _seed_checkpoint_path(base_checkpoint, seed)
+            args.live_checkpoint = (
+                _seed_checkpoint_path(base_live_checkpoint, seed) if base_live_checkpoint else None
+            )
+            print(f"=== seed {seed} ({run_number}/{len(seeds)}) checkpoint={args.checkpoint} ===")
+        summary = _execute(args)
+        if summary is not None:
+            summaries.append(summary)
+    if multi_seed and summaries:
+        _write_seed_aggregate(args, summaries)
 
 
 if __name__ == "__main__":

@@ -76,3 +76,10 @@ test_image/
 
 # Agents
 .agents/
+.sessions/
+.sessions
+sessions
+sessions/
+
+tests/
+tests
