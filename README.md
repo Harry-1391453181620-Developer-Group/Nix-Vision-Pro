@@ -209,8 +209,10 @@ selection rule: `--dedupe` removes byte-identical duplicates before splitting,
 `--test-split 0.1` reserves a held-out test split (evaluated once after
 training; the test file is written only when the split is non-empty),
 `--paired-eval` evaluates the live weights on the same validation split every
-epoch and saves their best checkpoint, and `--seed-list` repeats the whole job
-once per seed (per-seed checkpoints get a `_seed<seed>` suffix).
+epoch and saves their best checkpoint.  This command runs one seed; a
+multi-seed mean±std estimate is research-only (3x cost, add
+`--seed-list 42 43 44`; per-seed checkpoints get a `_seed<seed>` suffix and an
+aggregate JSON is written).
 
 ```powershell
 python train.py `
@@ -223,7 +225,6 @@ python train.py `
   --seed 42 `
   --dedupe `
   --test-split 0.1 `
-  --seed-list 42 43 44 `
   --model-width-scale 1.5 `
   --maol-mode full `
   --ema 0.9999 `

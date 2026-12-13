@@ -1447,6 +1447,22 @@ def _finalize_plotting(
             )
 
 
+def _save_notification(
+    kind: str,
+    *,
+    epoch: int,
+    val_loss: float,
+    val_acc: float,
+    metric: str,
+    path: Path,
+) -> str:
+    """Format the console line emitted right after a best checkpoint is saved."""
+    return (
+        f"  [SAVE {kind:<4}] epoch={epoch:<4} val_loss={val_loss:.4f} "
+        f"val_acc={val_acc:.4f} selected_by={metric} -> {path}"
+    )
+
+
 def _run_training(
     model: TorchCNN,
     stats: WarmupStats,
@@ -1644,6 +1660,7 @@ def _run_training(
             best_loss=float(best_val_loss),
             min_delta=float(args.min_delta),
         )
+        save_messages: list[str] = []
         if improved:
             best_epoch = epoch + 1
             bad_epochs = 0
@@ -1651,6 +1668,16 @@ def _run_training(
             checkpoint_model.save_weights(
                 Path(args.checkpoint),
                 metadata=_checkpoint_metadata(model, stats, args, is_ema=ema is not None, best_epoch=best_epoch),
+            )
+            save_messages.append(
+                _save_notification(
+                    "EMA",
+                    epoch=best_epoch,
+                    val_loss=float(val_loss),
+                    val_acc=float(val_acc),
+                    metric=str(args.early_stop_metric),
+                    path=Path(args.checkpoint),
+                )
             )
         else:
             bad_epochs += 1
@@ -1672,7 +1699,16 @@ def _run_training(
                     Path(live_checkpoint),
                     metadata=_checkpoint_metadata(model, stats, args, is_ema=False, best_epoch=best_epoch_live),
                 )
-                print(f"  saved best live checkpoint at epoch {best_epoch_live} (val_acc={live_val_acc:.4f})")
+                save_messages.append(
+                    _save_notification(
+                        "LIVE",
+                        epoch=best_epoch_live,
+                        val_loss=float(live_val_loss),
+                        val_acc=float(live_val_acc),
+                        metric=str(args.early_stop_metric),
+                        path=Path(live_checkpoint),
+                    )
+                )
         best_val_loss = min(best_val_loss, val_loss)
         best_val_acc = max(best_val_acc, val_acc)
 
@@ -1746,14 +1782,20 @@ def _run_training(
         _append_jsonl(metrics_path, final_metrics)
         if plotter is not None:
             plotter.update(metric_rows)
-        live_suffix = f" live_val_acc={live_val_acc:.3f}" if live_val is not None else ""
-        print(
-            f"[epoch {epoch + 1}/{args.epochs}] lr={current_lr:.6f} "
-            f"train_loss={avg['total']:.4f} train_acc={train_acc:.3f} "
-            f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} gap={gap:.3f}"
-            + live_suffix
-            + (" *" if improved else "")
+        eval_tag = "EMA" if ema is not None else "VAL"
+        live_part = (
+            f" | LIVE: val_loss={live_val_loss:.4f} val_acc={live_val_acc:.4f}"
+            if live_val is not None
+            else ""
         )
+        print(
+            f"[epoch {epoch + 1:>4}/{args.epochs}] lr={current_lr:.6f} "
+            f"| train: loss={avg['total']:.4f} acc={train_acc:.4f} "
+            f"| {eval_tag}: val_loss={val_loss:.4f} val_acc={val_acc:.4f} gap={gap:.4f}"
+            f"{live_part}"
+        )
+        for message in save_messages:
+            print(message)
         if args.early_stop and bad_epochs >= int(args.patience):
             print(f"Early stopping at epoch {epoch + 1}")
             break
@@ -1971,6 +2013,7 @@ def _run_linear_training(
             best_loss=float(best_val_loss),
             min_delta=float(args.min_delta),
         )
+        save_messages: list[str] = []
         if improved:
             best_epoch = epoch + 1
             bad_epochs = 0
@@ -1981,6 +2024,16 @@ def _run_linear_training(
                     is_ema=ema is not None,
                     best_epoch=best_epoch,
                 ),
+            )
+            save_messages.append(
+                _save_notification(
+                    "EMA" if ema is not None else "LIVE",
+                    epoch=best_epoch,
+                    val_loss=float(val_loss),
+                    val_acc=float(val_acc),
+                    metric=str(args.early_stop_metric),
+                    path=Path(args.checkpoint),
+                )
             )
         else:
             bad_epochs += 1
@@ -2002,7 +2055,16 @@ def _run_linear_training(
                     Path(live_checkpoint),
                     metadata=_linear_checkpoint_metadata(args, is_ema=False, best_epoch=best_epoch_live),
                 )
-                print(f"  saved best live checkpoint at epoch {best_epoch_live} (val_acc={live_val_acc:.4f})")
+                save_messages.append(
+                    _save_notification(
+                        "LIVE",
+                        epoch=best_epoch_live,
+                        val_loss=float(live_val_loss),
+                        val_acc=float(live_val_acc),
+                        metric=str(args.early_stop_metric),
+                        path=Path(live_checkpoint),
+                    )
+                )
         best_val_loss = min(best_val_loss, val_loss)
         best_val_acc = max(best_val_acc, val_acc)
 
@@ -2053,14 +2115,20 @@ def _run_linear_training(
         _append_jsonl(metrics_path, final_metrics)
         if plotter is not None:
             plotter.update(metric_rows)
-        live_suffix = f" live_val_acc={live_val_acc:.3f}" if live_val is not None else ""
-        print(
-            f"[epoch {epoch + 1}/{args.epochs}] lr={current_lr:.6f} "
-            f"train_loss={train_loss:.4f} train_acc={train_acc:.3f} "
-            f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} gap={gap:.3f}"
-            + live_suffix
-            + (" *" if improved else "")
+        eval_tag = "EMA" if ema is not None else "VAL"
+        live_part = (
+            f" | LIVE: val_loss={live_val_loss:.4f} val_acc={live_val_acc:.4f}"
+            if live_val is not None
+            else ""
         )
+        print(
+            f"[epoch {epoch + 1:>4}/{args.epochs}] lr={current_lr:.6f} "
+            f"| train: loss={train_loss:.4f} acc={train_acc:.4f} "
+            f"| {eval_tag}: val_loss={val_loss:.4f} val_acc={val_acc:.4f} gap={gap:.4f}"
+            f"{live_part}"
+        )
+        for message in save_messages:
+            print(message)
         if args.early_stop and bad_epochs >= int(args.patience):
             print(f"Early stopping at epoch {epoch + 1}")
             break
@@ -2594,7 +2662,15 @@ def _execute(args: argparse.Namespace) -> dict[str, Any] | None:
             test_loader=test_loader,
         )
         print(f"Run summary: {run_dir / 'summary.json'}")
-        print(f"Best epoch: {summary['best_epoch']}  best_val_acc={summary['best_val_acc']:.4f}")
+        print(
+            f"Best {'EMA' if args.ema else 'VAL'}: epoch={summary['best_epoch']} "
+            f"val_acc={summary['best_val_acc']:.4f} -> {summary['checkpoint']}"
+        )
+        if summary.get("best_val_acc_live") is not None:
+            print(
+                f"Best LIVE: epoch={summary['best_epoch_live']} "
+                f"val_acc={summary['best_val_acc_live']:.4f} -> {summary['live_checkpoint']}"
+            )
         if args.enforce_readonly_dataset and pre_signature is not None:
             _verify_dataset_unchanged(data_dir, pre_signature, True)
         return summary
@@ -2679,7 +2755,15 @@ def _execute(args: argparse.Namespace) -> dict[str, Any] | None:
         test_loader=test_loader,
     )
     print(f"Run summary: {run_dir / 'summary.json'}")
-    print(f"Best epoch: {summary['best_epoch']}  best_val_acc={summary['best_val_acc']:.4f}")
+    print(
+        f"Best {'EMA' if args.ema else 'VAL'}: epoch={summary['best_epoch']} "
+        f"val_acc={summary['best_val_acc']:.4f} -> {summary['checkpoint']}"
+    )
+    if summary.get("best_val_acc_live") is not None:
+        print(
+            f"Best LIVE: epoch={summary['best_epoch_live']} "
+            f"val_acc={summary['best_val_acc_live']:.4f} -> {summary['live_checkpoint']}"
+        )
 
     if args.enforce_readonly_dataset and pre_signature is not None:
         _verify_dataset_unchanged(data_dir, pre_signature, True)
